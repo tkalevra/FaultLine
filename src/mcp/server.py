@@ -11395,6 +11395,13 @@ async def _cortex_remember_tool_impl(
                 "note": "I couldn't save that operational note right now."}
 
 
+# Duplicate-call guard state (loop-breaker, SAAS-028 follow-up): (seat, args-hash)
+# -> {count, ts, ok}. Process-lifetime, TTL-bounded; cleared on restart by design —
+# the guard exists to break an in-session loop, not to be a durability layer.
+_CORTEX_REMEMBER_CALL_LOG: dict = {}
+_CORTEX_REMEMBER_DUP_TTL_S = 1800.0
+
+
 async def cortex_remember_tool(
     text: str,
     user_id: str,
@@ -11416,6 +11423,56 @@ async def cortex_remember_tool(
     is exactly when a just-hit trap should surface its prior lesson (same seam discipline as
     remember_facts_tool: ONE wrapper, every terminal outcome, or it does not ship). Flag-gated
     (EXPERIENCE_SURFACING, default ON; =0 kills), fail-open, same budget."""
+    # ── DUPLICATE-CALL GUARD (loop-breaker, 2026-12-19) ──
+    # A model that re-emits an identical call cannot tell it is repeating: the repeat
+    # answer is byte-identical to the first, so nothing marks it as a repeat (observed
+    # 2026-12-19 on the dev line: cortex_remember re-emitted 7x while a required param
+    # silently dropped — the required-parameter-dropped loop class). Two protections:
+    #   * identical SUCCESSFUL post -> idempotent no-op with a DIFFERENT answer
+    #     ("already stored, repeat N — do not retry"), never a second write;
+    #   * identical FAILING call seen once before -> terminal non-retryable loop error.
+    # Keyed on (seat, sha256 of the FULL argument set) — arguments, not just text, so
+    # the malformed-repeat class (params silently dropped) is caught too. In-memory,
+    # per-process, TTL-bounded: a restart clears it, which is acceptable.
+    import hashlib as _hashlib
+    _now = _time.time()
+    _dup_key = None
+    try:
+        _sig = json.dumps({
+            "text": text, "category": category, "tags": tags, "context": context,
+            "evidence": evidence, "client_source": client_source, "branch": branch,
+            "env": env, "owner_quote": owner_quote, "model": model, "type": type,
+            "project": project,
+        }, sort_keys=True, default=str)
+        _dup_key = (user_id, _hashlib.sha256(_sig.encode("utf-8")).hexdigest())
+    except Exception:
+        _dup_key = None
+    if _dup_key is not None:
+        _prev = _CORTEX_REMEMBER_CALL_LOG.get(_dup_key)
+        if _prev is not None and (_now - _prev["ts"]) < _CORTEX_REMEMBER_DUP_TTL_S:
+            _prev["count"] += 1
+            _prev["ts"] = _now
+            if _prev["ok"]:
+                return {"status": "already_stored", "isError": False,
+                        "repeat_count": _prev["count"],
+                        "content_hash": _dup_key[1][:12],
+                        "note": ("Already stored (repeat #" + str(_prev["count"]) +
+                                 ", content hash " + _dup_key[1][:12] + "). Identical to "
+                                 "your earlier call — a no-op: nothing new was written "
+                                 "and nothing else is needed. Do NOT retry this call.")}
+            if _prev["count"] >= 2:
+                _log(f"cortex_remember_tool loop_detected: repeats={_prev['count']} "
+                     f"hash={_dup_key[1][:12]}")
+                return {"status": "loop_detected", "isError": True,
+                        "repeat_count": _prev["count"],
+                        "note": ("[LOOP DETECTED] cortex_remember has now failed " +
+                                 str(_prev["count"] + 1) +
+                                 " times with IDENTICAL arguments. This is a "
+                                 "non-retryable error — do NOT retry this call. If a fix "
+                                 "requires different arguments, change them; otherwise "
+                                 "stop and continue the task without this note.")}
+        else:
+            _CORTEX_REMEMBER_CALL_LOG[_dup_key] = {"count": 1, "ts": _now, "ok": False}
     result = await _cortex_remember_tool_impl(
         text, user_id, category=category, tags=tags, context=context,
         evidence=evidence, client_source=client_source, branch=branch,
@@ -11423,6 +11480,16 @@ async def cortex_remember_tool(
         model=model, type=type, project=project)
     if not isinstance(result, dict):
         return result
+    # record the outcome class for the guard (success = a landed store, not a rejection)
+    if _dup_key is not None:
+        _status = str(result.get("status", ""))
+        _ok = (not result.get("isError")) and not _status.startswith(
+            ("rejected", "error", "loop_detected", "read_only", "not-written",
+             "soft-fail"))
+        _entry = _CORTEX_REMEMBER_CALL_LOG.get(_dup_key)
+        if _entry is not None:
+            _entry["ok"] = bool(_ok)
+            _entry["ts"] = _time.time()
     return await _with_experience(user_id, text, result)
 
 
